@@ -12,6 +12,8 @@ interface PromotionResponse {
 interface PromptResponse {
   prompt: string;
   isDefault: boolean;
+  liveRules?: Array<{ clave: string; texto: string; autor: string; updated_at: number }>;
+  recentChanges?: Array<{ id: number; tipo: string; clave: string | null; autor: string | null; motivo: string | null; created_at: number }>;
 }
 
 interface CatalogResponse {
@@ -40,6 +42,8 @@ export function PromotionEditor() {
   const [tab, setTab] = useState<"prompt" | "precios" | "promo">("prompt");
   const [prompt, setPrompt] = useState("");
   const [isDefaultPrompt, setIsDefaultPrompt] = useState(true);
+  const [liveRules, setLiveRules] = useState<NonNullable<PromptResponse["liveRules"]>>([]);
+  const [recentChanges, setRecentChanges] = useState<NonNullable<PromptResponse["recentChanges"]>>([]);
   const [catalogText, setCatalogText] = useState("");
   const [content, setContent] = useState("");
   const [enabled, setEnabled] = useState(false);
@@ -63,6 +67,8 @@ export function PromotionEditor() {
     setEnabled(promotionJson.promotion.enabled === 1);
     setPrompt(promptJson.prompt);
     setIsDefaultPrompt(promptJson.isDefault);
+    setLiveRules(promptJson.liveRules ?? []);
+    setRecentChanges(promptJson.recentChanges ?? []);
     setCatalogText(
       catalogJson.items
         .map((item) =>
@@ -97,6 +103,8 @@ export function PromotionEditor() {
       const json = (await res.json()) as PromptResponse;
       setPrompt(json.prompt);
       setIsDefaultPrompt(json.isDefault);
+      setLiveRules(json.liveRules ?? []);
+      setRecentChanges(json.recentChanges ?? []);
       setSaved("Prompt guardado. Ya aplica en vivo.");
     } finally {
       setSavingPrompt(false);
@@ -233,9 +241,7 @@ export function PromotionEditor() {
           {tab === "prompt" ? (
             <form onSubmit={submitPrompt} className="space-y-3">
               <div className="rounded-md border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-900">
-                {isDefaultPrompt
-                  ? "Estas viendo el prompt base. Al guardarlo, quedara editable desde SQLite."
-                  : "Estas usando un prompt personalizado guardado en vivo."}
+                <strong>Fuente única de verdad (Leti):</strong> este es el mismo prompt base que usa Leti y que ve/edita Poly por API. Abajo ves también las reglas vivas activas y quién editó cada cambio.
               </div>
               <textarea
                 value={prompt}
@@ -253,6 +259,39 @@ export function PromotionEditor() {
                   {savingPrompt ? "Guardando..." : "Guardar prompt"}
                 </button>
               </div>
+
+              {liveRules.length > 0 ? (
+                <div className="mt-3 rounded-md border border-indigo-200 bg-indigo-50/60 p-3">
+                  <div className="mb-1.5 text-xs font-bold text-indigo-900">
+                    Reglas vivas inyectadas a Leti ({liveRules.length}) · editadas por Poly
+                  </div>
+                  <div className="max-h-40 space-y-2 overflow-y-auto text-xs text-stone-700">
+                    {liveRules.map((r) => (
+                      <div key={r.clave} className="rounded bg-white px-2.5 py-1.5 border border-indigo-100">
+                        <div className="flex items-center justify-between gap-2 font-semibold text-indigo-950">
+                          <span className="font-mono">{r.clave}</span>
+                          <span className="text-[11px] font-normal text-stone-500">por {r.autor}</span>
+                        </div>
+                        <p className="mt-0.5 whitespace-pre-wrap text-[11.5px] text-stone-700">{r.texto}</p>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              ) : null}
+
+              {recentChanges.length > 0 ? (
+                <div className="mt-2 rounded-md border border-stone-200 bg-stone-50 p-2.5">
+                  <div className="mb-1 text-xs font-bold text-stone-700">Últimos cambios al prompt</div>
+                  <ul className="space-y-1 text-[11px] text-stone-600">
+                    {recentChanges.slice(0, 6).map((ch) => (
+                      <li key={ch.id}>
+                        <strong>{ch.autor || "equipo"}</strong> · {ch.tipo}{ch.clave ? ` (${ch.clave})` : ""}: {ch.motivo || "sin motivo"} ·{" "}
+                        {new Date(ch.created_at * 1000).toLocaleString("es-MX", { day: "2-digit", month: "short", hour: "2-digit", minute: "2-digit" })}
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              ) : null}
             </form>
           ) : tab === "precios" ? (
             <form onSubmit={submitCatalog} className="space-y-3">

@@ -17,6 +17,7 @@ import {
   getOutgoingMessageContentByWaId,
   getOrCreateConversation,
   getPendingOutbox,
+  guiaYaInformadaPorOtroMensaje,
   insertMessage,
   markCampaignRecipientFailed,
   markCampaignRecipientSent,
@@ -24,10 +25,14 @@ import {
   markOutboxSending,
   markOutboxSent,
   setConnectionState,
+  conversationHasInboundUserMessage,
+  updateConversationResolvedJid,
+  updateOutboxDeliveryStatus,
 } from "../db";
 import { botLog } from "../bot-log";
 import { handleIncomingMessage } from "./handler";
 import { phoneNumbersMatch } from "../whatsapp-identity";
+import { contenidoOutbox } from "../contenido-outbox";
 
 export interface BaileysHandle {
   sock: WASocket;
@@ -140,12 +145,29 @@ async function processOutbox(sock: WASocket): Promise<void> {
     const pending = getPendingOutbox(20);
 
     for (const item of pending) {
+      if (guiaYaInformadaPorOtroMensaje(item.id)) {
+        markOutboxSent(item.id);
+        botLog("[bot] Aviso de guía omitido: ya se informó en otro mensaje.");
+        continue;
+      }
       if (!markOutboxSending(item.id)) continue;
 
       try {
-        const sent = await withDeliveryTimeout(
-          sock.sendMessage(jidFromPhone(item.phone), { text: item.content }),
-        );
+        const content = contenidoOutbox(item);
+        let targetJid = jidFromPhone(item.phone);
+        if (!targetJid.endsWith("@lid") && !conversationHasInboundUserMessage(item.conversation_id)) {
+          try {
+            const resolved = await resolveWhatsappJid(sock, item.phone);
+            if (resolved && resolved !== targetJid) {
+              botLog(`[bot] JID resuelto para chat nuevo ${item.conversation_id}: ${item.phone} -> ${resolved}`);
+              targetJid = resolved;
+              updateConversationResolvedJid(item.conversation_id, resolved);
+            }
+          } catch (resErr) {
+            botLog(`[bot] Aviso resolviendo JID nuevo ${item.phone}`, { error: String(resErr) });
+          }
+        }
+        const sent = await withDeliveryTimeout(sock.sendMessage(targetJid, content));
         markOutboxSent(item.id, sent?.key?.id);
         botLog(`[bot] → Mensaje confirmado para ${item.phone}`, {
           outboxId: item.id,
@@ -351,6 +373,16 @@ export async function startBaileys(): Promise<BaileysHandle> {
 
   sock.ev.on("creds.update", saveCreds);
 
+  sock.ev.on("messages.update", (updates) => {
+    for (const u of updates) {
+      if (!u.key?.fromMe || !u.key?.id || u.update?.status == null) continue;
+      const st = Number(u.update.status);
+      if (st === 3) updateOutboxDeliveryStatus(u.key.id, "delivered");
+      else if (st === 4 || st === 5) updateOutboxDeliveryStatus(u.key.id, "read");
+      else if (st === 0) updateOutboxDeliveryStatus(u.key.id, "failed");
+    }
+  });
+
   sock.ev.on("messages.upsert", ({ messages, type }) => {
     botLog(`[bot] messages.upsert type=${type} count=${messages.length}`, {
       messages: messages.map((msg) => ({
@@ -365,6 +397,13 @@ export async function startBaileys(): Promise<BaileysHandle> {
 
     for (const msg of messages) {
       const messageId = msg.key.id;
+      const vacio = !msg.message || Object.keys(msg.message).length === 0;
+      if (vacio && !msg.key.remoteJid?.endsWith("@g.us") && msg.key.remoteJid !== "status@broadcast") {
+        // WhatsApp a veces entrega primero un aviso vacío (mensaje aún cifrado) y segundos después el texto real
+        // con el mismo id. Si lo marcáramos como visto aquí, el texto real se tiraría y el cliente se quedaría sin respuesta.
+        botLog("[bot] Mensaje aún sin descifrar; se espera la entrega real.", { id: messageId, remoteJid: msg.key.remoteJid });
+        continue;
+      }
       if (messageId) {
         if (seenMessageIds.has(messageId)) continue;
         seenMessageIds.add(messageId);
