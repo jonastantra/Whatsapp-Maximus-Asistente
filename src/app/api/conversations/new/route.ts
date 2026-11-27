@@ -6,7 +6,7 @@ const INICIOS_STATE = "/home/jon/.local/share/maximus-whatsapp/inicios-texto-lib
 const CONTACTOS_COLA = "/home/jon/.local/share/maximus-whatsapp/contactos-pendientes.jsonl";
 const BAJAS_FILE = "/home/jon/servidor/carritos/bajas.txt";
 const TELEFONOS_PROPIOS = new Set(["5569380408", "5641989504"]);
-const ESPACIADO_SEG = 45;
+const ESPACIADO_SEG = 600;
 const TOPE_DIA = 25;
 
 function normTel10(raw: string): string | null {
