@@ -236,6 +236,7 @@ export function ConversationPanel({
               messageId={message.id}
               hasImage={message.has_image === 1}
               role={message.role}
+              senderLabel={message.sender_label}
               content={message.content}
               createdAt={message.created_at}
               deliveryStatus={message.delivery_status}

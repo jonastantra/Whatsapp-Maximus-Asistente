@@ -26,14 +26,20 @@ export interface Conversation {
   context_notes: string | null;
   alternate_jid: string | null;
   export_category: ExportCategory;
+  poly_direct?: number;
+  poly_direct_reason?: string | null;
   last_message_at: number | null;
   created_at: number;
   codigo?: string | null;
+  escalated_for_poly?: 0 | 1;
+  escalated_reason?: string | null;
+  escalated_at?: number | null;
 }
 
 export interface ConversationListItem extends Conversation {
   last_message_preview: string | null;
   last_message_role: MessageRole | null;
+  last_message_sender_label?: string | null;
 }
 
 export interface Message {
@@ -41,6 +47,7 @@ export interface Message {
   conversation_id: number;
   role: MessageRole;
   content: string;
+  sender_label?: string | null;
   created_at: number;
   delivery_status?: DeliveryStatus | null;
   delivery_error?: string | null;
@@ -67,6 +74,10 @@ export interface OutboxItem {
   phone: string;
   content: string;
   shipment_pdf_path?: string | null;
+  media_path?: string | null;
+  media_mime?: string | null;
+  media_type?: string | null;
+  delivery_status?: string | null;
   message_id: number | null;
   status: DeliveryStatus;
   attempts: number;
@@ -298,6 +309,55 @@ CREATE TABLE IF NOT EXISTS campaign_recipients (
 
 CREATE INDEX IF NOT EXISTS idx_campaign_recipients_due
   ON campaign_recipients(status, next_send_at);
+
+CREATE TABLE IF NOT EXISTS bot_live_context (
+  clave TEXT PRIMARY KEY,
+  texto TEXT NOT NULL,
+  autor TEXT NOT NULL DEFAULT 'sistema',
+  updated_at INTEGER NOT NULL DEFAULT (unixepoch())
+);
+
+CREATE TABLE IF NOT EXISTS bot_live_context_history (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  clave TEXT NOT NULL,
+  texto_anterior TEXT,
+  texto_nuevo TEXT,
+  autor TEXT NOT NULL,
+  created_at INTEGER NOT NULL DEFAULT (unixepoch())
+);
+
+CREATE TABLE IF NOT EXISTS postventa_incidents (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  conversation_id INTEGER NOT NULL REFERENCES conversations(id),
+  motivo TEXT NOT NULL,
+  detalle TEXT NOT NULL DEFAULT '',
+  estado TEXT NOT NULL CHECK(estado IN ('abierta','en_revision','resuelta')) DEFAULT 'abierta',
+  origen TEXT NOT NULL DEFAULT 'bot',
+  abierta_at INTEGER NOT NULL DEFAULT (unixepoch()),
+  actualizada_at INTEGER NOT NULL DEFAULT (unixepoch()),
+  resuelta_at INTEGER,
+  resuelta_por TEXT,
+  nota TEXT NOT NULL DEFAULT ''
+);
+
+CREATE INDEX IF NOT EXISTS idx_postventa_incidents_conv_estado
+  ON postventa_incidents(conversation_id, estado);
+
+CREATE TABLE IF NOT EXISTS external_shipments (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  tracking TEXT NOT NULL UNIQUE,
+  carrier TEXT NOT NULL DEFAULT 'Skydropx',
+  service TEXT NOT NULL DEFAULT 'shopify-externa',
+  pedido_shopify TEXT NOT NULL DEFAULT '',
+  telefono TEXT NOT NULL DEFAULT '',
+  nombre TEXT NOT NULL DEFAULT '',
+  conversation_id INTEGER,
+  origen TEXT NOT NULL DEFAULT 'poly',
+  created_at INTEGER NOT NULL DEFAULT (unixepoch())
+);
+
+CREATE INDEX IF NOT EXISTS idx_external_shipments_conv
+  ON external_shipments(conversation_id);
 `);
 
 const imageEventColumns = db.prepare("PRAGMA table_info(inbound_image_events)").all() as {name:string}[];
@@ -317,7 +377,7 @@ const conversationColumns = db.pragma("table_info(conversations)") as Array<{ na
 if (!conversationColumns.some((item) => item.name === "mode_changed_at")) {
   db.transaction(() => {
     db.exec("ALTER TABLE conversations ADD COLUMN mode_changed_at INTEGER NOT NULL DEFAULT 0");
-    db.exec("UPDATE conversations SET mode_changed_at = unixepoch() WHERE mode = 'HUMAN'");
+    db.exec("UPDATE conversations SET mode_changed_at = unixepoch() WHERE mode = 'HUMAN' AND COALESCE(escalated_for_poly, 0) = 0 AND COALESCE(export_category, '') NOT IN ('personal', 'excluded')");
   })();
 }
 
@@ -366,6 +426,9 @@ ensureColumn(
 // Código fijo de cada cliente: AAMMDD (día de su primer mensaje) + "." + número de chat. Ej. 261117.3179
 // Sirve para distinguir clientes con el mismo nombre («Maximus», «Juan»…) y lo usan todas las IAs.
 ensureColumn("conversations", "codigo", "ALTER TABLE conversations ADD COLUMN codigo TEXT");
+ensureColumn("conversations", "escalated_for_poly", "ALTER TABLE conversations ADD COLUMN escalated_for_poly INTEGER NOT NULL DEFAULT 0");
+ensureColumn("conversations", "escalated_reason", "ALTER TABLE conversations ADD COLUMN escalated_reason TEXT");
+ensureColumn("conversations", "escalated_at", "ALTER TABLE conversations ADD COLUMN escalated_at INTEGER");
 db.exec(`
 UPDATE conversations SET codigo = substr(strftime('%Y%m%d', COALESCE(
   (SELECT MIN(m.created_at) FROM messages m WHERE m.conversation_id = conversations.id), conversations.created_at),
@@ -425,6 +488,12 @@ ensureColumn(
   "outbox",
   "sent_at",
   "ALTER TABLE outbox ADD COLUMN sent_at INTEGER",
+);
+
+ensureColumn(
+  "messages",
+  "sender_label",
+  "ALTER TABLE messages ADD COLUMN sender_label TEXT",
 );
 
 db.exec(`
@@ -503,8 +572,8 @@ const insertConversationStmt = db.prepare(`
 `);
 
 const insertMessageStmt = db.prepare(`
-  INSERT INTO messages (conversation_id, role, content)
-  VALUES (?, ?, ?)
+  INSERT INTO messages (conversation_id, role, content, sender_label)
+  VALUES (?, ?, ?, ?)
 `);
 
 const touchConversationStmt = db.prepare(`
@@ -514,8 +583,8 @@ const touchConversationStmt = db.prepare(`
 `);
 
 const insertMessageTx = db.transaction(
-  (conversationId: number, role: MessageRole, content: string) => {
-    const result = insertMessageStmt.run(conversationId, role, content);
+  (conversationId: number, role: MessageRole, content: string, senderLabel?: string | null) => {
+    const result = insertMessageStmt.run(conversationId, role, content, senderLabel ?? null);
     touchConversationStmt.run(conversationId);
     return Number(result.lastInsertRowid);
   },
@@ -598,8 +667,9 @@ export function insertMessage(
   conversationId: number,
   role: MessageRole,
   content: string,
+  senderLabel?: string | null,
 ): number {
-  return insertMessageTx(conversationId, role, content);
+  return insertMessageTx(conversationId, role, content, senderLabel ?? null);
 }
 
 // Insertar y encolar como una sola operación para no duplicar respuestas si
@@ -611,7 +681,7 @@ export function registerUncaptionedImage(conversationId: number, jid: string, ev
     const inserted = db.prepare("INSERT OR IGNORE INTO inbound_image_events(event_id) VALUES (?)").run(eventId);
     if (!inserted.changes) return false;
     if (fromMe) {
-      const imageMessageId = insertMessage(conversationId, "human", "[Imagen enviada]");
+      const imageMessageId = insertMessage(conversationId, "human", "[Imagen enviada]", "Humano · Celular");
       db.prepare("UPDATE inbound_image_events SET message_id = ? WHERE event_id = ?").run(imageMessageId, eventId);
       setMode(conversationId, "HUMAN");
       return true;
@@ -621,7 +691,7 @@ export function registerUncaptionedImage(conversationId: number, jid: string, ev
     const conversation = getConversationById(conversationId);
     if (!responseAllowed || !conversation || conversation.mode !== "AI" || getBotSettings().ai_paused === 1) return true;
     const response = "Gracias, recibimos tu imagen. Un asesor la revisará y te ayudará por aquí.";
-    const messageId = insertMessage(conversationId, "assistant", response);
+    const messageId = insertMessage(conversationId, "assistant", response, "Bot · Regla automática");
     enqueueOutbox(conversationId, jid, response, messageId);
     setMode(conversationId, "HUMAN");
     return true;
@@ -719,6 +789,30 @@ export function setMode(
   return getConversationById(conversationId);
 }
 
+export function markEscalatedForPoly(conversationId: number, reason: string): Conversation | null {
+  db.prepare(
+    "UPDATE conversations SET mode = 'HUMAN', mode_changed_at = unixepoch(), escalated_for_poly = 1, escalated_reason = ?, escalated_at = unixepoch() WHERE id = ?"
+  ).run((reason || "escalado").slice(0, 120), conversationId);
+  return getConversationById(conversationId);
+}
+
+export function appendImageDescription(messageId: number, description: string): void {
+  const clean = (description || "").trim().slice(0, 500);
+  if (!clean) return;
+  const row = db.prepare("SELECT content FROM messages WHERE id = ?").get(messageId) as { content?: string } | undefined;
+  if (!row) return;
+  const cur = (row.content || "").trim();
+  const tag = `[Imagen analizada por IA: ${clean}]`;
+  const next = cur.includes("[Imagen recibida sin texto]")
+    ? cur.replace("[Imagen recibida sin texto]", tag)
+    : (cur ? `${cur}\n${tag}` : tag);
+  db.prepare("UPDATE messages SET content = ? WHERE id = ?").run(next, messageId);
+}
+
+export function clearEscalatedForPoly(conversationId: number): void {
+  db.prepare("UPDATE conversations SET escalated_for_poly = 0 WHERE id = ?").run(conversationId);
+}
+
 export function reactivateInactiveHumanChats(now = Math.floor(Date.now() / 1000)): number {
   return db.prepare(`UPDATE conversations SET mode = 'AI', mode_changed_at = ?
     WHERE mode = 'HUMAN' AND MAX(COALESCE(last_message_at, 0), COALESCE(mode_changed_at, 0)) <= ? - 10800`).run(now, now).changes;
@@ -774,7 +868,11 @@ export function listConversations(): ConversationListItem[] {
         (
           SELECT m.role FROM messages m WHERE m.conversation_id = c.id
           ORDER BY m.created_at DESC, m.id DESC LIMIT 1
-        ) AS last_message_role
+        ) AS last_message_role,
+        (
+          SELECT m.sender_label FROM messages m WHERE m.conversation_id = c.id
+          ORDER BY m.created_at DESC, m.id DESC LIMIT 1
+        ) AS last_message_sender_label
       FROM conversations c
       ORDER BY COALESCE(c.last_message_at, c.created_at) DESC, c.id DESC
     `,
@@ -922,13 +1020,13 @@ export function enqueueOutbox(
 
 // Tanto la respuesta normal como la de respaldo comparten esta comprobación:
 // si llegó otro mensaje o intervino una persona, la respuesta vieja se descarta.
-export function enqueueAiReplyIfCurrent(conversationId: number, inboundMessageId: number, phone: string, content: string): boolean {
+export function enqueueAiReplyIfCurrent(conversationId: number, inboundMessageId: number, phone: string, content: string, senderLabel = "Leti"): boolean {
   return db.transaction(() => {
     const latest=db.prepare('SELECT id,role FROM messages WHERE conversation_id=? ORDER BY id DESC LIMIT 1').get(conversationId) as {id:number;role:string}|undefined;
     if (!latest || latest.id!==inboundMessageId || latest.role!=='user') return false;
     const c=getConversationById(conversationId);
     if (!c || c.mode!=='AI' || getBotSettings().ai_paused===1) return false;
-    const id=insertMessage(conversationId,'assistant',content);
+    const id=insertMessage(conversationId,'assistant',content,senderLabel);
     enqueueOutbox(conversationId,phone,content,id);
     return true;
   })();
@@ -978,6 +1076,7 @@ export function markOutboxSent(id: number, waMessageId?: string | null): void {
     UPDATE outbox
     SET sent = 1,
         status = 'sent',
+        delivery_status = 'sent',
         last_error = NULL,
         wa_message_id = ?,
         sent_at = unixepoch()
@@ -988,10 +1087,20 @@ export function markOutboxSent(id: number, waMessageId?: string | null): void {
 
 export function guiaYaInformadaPorOtroMensaje(outboxId: number): boolean {
   return !!db.prepare(`SELECT 1 FROM shipment_notifications n
-    JOIN messages m ON m.conversation_id=n.conversation_id AND m.id<>n.message_id
-      AND m.role IN ('human','assistant') AND instr(m.content,n.tracking)>0
-    LEFT JOIN outbox o ON o.message_id=m.id
-    WHERE n.outbox_id=? AND (o.id IS NULL OR o.status='sent') LIMIT 1`).get(outboxId);
+    JOIN shipment_notifications prev ON prev.tracking = n.tracking AND prev.outbox_id <> n.outbox_id
+    JOIN outbox po ON po.id = prev.outbox_id AND po.status = 'sent'
+    WHERE n.outbox_id = ? LIMIT 1`).get(outboxId);
+}
+
+export function updateOutboxDeliveryStatus(waMessageId: string, newStatus: "delivered" | "read" | "failed"): void {
+  if (!waMessageId) return;
+  if (newStatus === "read") {
+    db.prepare("UPDATE outbox SET delivery_status = 'read' WHERE wa_message_id = ?").run(waMessageId);
+  } else if (newStatus === "delivered") {
+    db.prepare("UPDATE outbox SET delivery_status = 'delivered' WHERE wa_message_id = ? AND COALESCE(delivery_status,'sent') NOT IN ('read')").run(waMessageId);
+  } else if (newStatus === "failed") {
+    db.prepare("UPDATE outbox SET delivery_status = 'failed' WHERE wa_message_id = ? AND COALESCE(delivery_status,'sent') NOT IN ('delivered','read')").run(waMessageId);
+  }
 }
 
 export function markOutboxFailed(
@@ -1003,11 +1112,13 @@ export function markOutboxFailed(
     `
     UPDATE outbox
     SET status = ?,
+        delivery_status = CASE WHEN ? = 'failed' THEN 'failed' ELSE delivery_status END,
         last_error = ?,
         next_attempt_at = unixepoch() + ?
     WHERE id = ?
   `,
   ).run(
+    options.retry ? "pending" : "failed",
     options.retry ? "pending" : "failed",
     error.slice(0, 1000),
     options.delaySeconds ?? 0,
@@ -1490,3 +1601,129 @@ export function searchConversationIds(query: string, limit = 60): number[] {
   `).all(like, like, like, like, dlike, dlike, dlike, like, dlike, dlike, limit) as {id:number}[];
   return rows.map((r) => r.id);
 }
+
+
+export interface BotLiveContextItem {
+  clave: string;
+  texto: string;
+  autor: string;
+  updated_at: number;
+}
+
+export function listBotLiveContext(): BotLiveContextItem[] {
+  return db
+    .prepare("SELECT clave, texto, autor, updated_at FROM bot_live_context ORDER BY clave ASC")
+    .all() as BotLiveContextItem[];
+}
+
+export function openPostventaIncidentIfNone(
+  conversationId: number,
+  motivo: string,
+  detalle: string,
+  origen = "bot",
+): number {
+  const existing = db
+    .prepare(
+      "SELECT id FROM postventa_incidents WHERE conversation_id = ? AND estado IN ('abierta', 'en_revision') ORDER BY id DESC LIMIT 1",
+    )
+    .get(conversationId) as { id: number } | undefined;
+  if (existing) {
+    db.prepare(
+      "UPDATE postventa_incidents SET actualizada_at = unixepoch(), detalle = CASE WHEN detalle = '' THEN ? ELSE detalle END WHERE id = ?",
+    ).run(detalle.slice(0, 400), existing.id);
+    return existing.id;
+  }
+  const info = db
+    .prepare(
+      "INSERT INTO postventa_incidents (conversation_id, motivo, detalle, estado, origen) VALUES (?, ?, ?, 'abierta', ?)",
+    )
+    .run(conversationId, motivo.slice(0, 80), detalle.slice(0, 400), origen.slice(0, 40));
+  return Number(info.lastInsertRowid);
+}
+
+
+export interface LiveRuleRow {
+  clave: string;
+  texto: string;
+  autor: string;
+  updated_at: number;
+}
+
+export interface BotChangeRow {
+  id: number;
+  tipo: string;
+  clave: string | null;
+  autor: string | null;
+  motivo: string | null;
+  created_at: number;
+}
+
+export function getPromptExtras(): { liveRules: LiveRuleRow[]; recentChanges: BotChangeRow[] } {
+  let liveRules: LiveRuleRow[] = [];
+  let recentChanges: BotChangeRow[] = [];
+  try {
+    liveRules = db
+      .prepare("SELECT clave, texto, autor, updated_at FROM bot_live_context ORDER BY clave ASC")
+      .all() as LiveRuleRow[];
+  } catch {
+    liveRules = [];
+  }
+  try {
+    recentChanges = db
+      .prepare("SELECT id, tipo, clave, autor, motivo, created_at FROM bot_cambios ORDER BY id DESC LIMIT 10")
+      .all() as BotChangeRow[];
+  } catch {
+    recentChanges = [];
+  }
+  return { liveRules, recentChanges };
+}
+
+export function logPanelPromptChange(antes: string | null, despues: string, autor = "jon (panel)", motivo = "Editado desde el panel web"): void {
+  try {
+    db.prepare(
+      "INSERT INTO bot_cambios (tipo, clave, antes, despues, autor, motivo, created_at) VALUES ('prompt_base', 'custom_prompt', ?, ?, ?, ?, unixepoch())"
+    ).run(antes ?? "", despues, autor, motivo);
+  } catch {
+    // tabla opcional si aun no existe
+  }
+}
+
+
+export function getLastOutboundMessage(conversationId: number): { role: string; sender_label: string | null; created_at: number } | null {
+  const row = db
+    .prepare(
+      `SELECT role, sender_label, created_at
+       FROM messages
+       WHERE conversation_id = ? AND role IN ('human', 'assistant')
+       ORDER BY id DESC LIMIT 1`,
+    )
+    .get(conversationId) as { role: string; sender_label: string | null; created_at: number } | undefined;
+  return row ?? null;
+}
+
+
+export function conversationHasInboundUserMessage(conversationId: number): boolean {
+  return !!db
+    .prepare("SELECT 1 FROM messages WHERE conversation_id = ? AND role = 'user' LIMIT 1")
+    .get(conversationId);
+}
+
+export function updateConversationResolvedJid(conversationId: number, resolvedJid: string): void {
+  if (!resolvedJid) return;
+  try {
+    const existing = db
+      .prepare("SELECT id FROM conversations WHERE phone = ? AND id <> ?")
+      .get(resolvedJid, conversationId) as { id: number } | undefined;
+    if (!existing) {
+      db.prepare("UPDATE conversations SET phone = ?, alternate_jid = COALESCE(alternate_jid, ?) WHERE id = ?")
+        .run(resolvedJid, resolvedJid, conversationId);
+    } else {
+      db.prepare("UPDATE conversations SET alternate_jid = ? WHERE id = ?")
+        .run(resolvedJid, conversationId);
+    }
+  } catch {
+    // defensa ante UNIQUE constraint
+  }
+}
+
+export function getDb() { return db; }

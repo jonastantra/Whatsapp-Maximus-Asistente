@@ -111,10 +111,15 @@ export function ConnectionGate() {
       });
       const json = (await res.json()) as { messages: Message[] };
       const current = messagesRef.current;
-      const currentLast = current.at(-1)?.id ?? null;
-      const nextLast = json.messages.at(-1)?.id ?? null;
+      const currentTail = current.at(-1);
+      const nextTail = json.messages.at(-1);
 
-      if (current.length !== json.messages.length || currentLast !== nextLast) {
+      if (
+        current.length !== json.messages.length ||
+        (currentTail?.id ?? null) !== (nextTail?.id ?? null) ||
+        (currentTail?.sender_label ?? null) !== (nextTail?.sender_label ?? null) ||
+        (currentTail?.delivery_status ?? null) !== (nextTail?.delivery_status ?? null)
+      ) {
         setMessages(json.messages);
       }
     } finally {

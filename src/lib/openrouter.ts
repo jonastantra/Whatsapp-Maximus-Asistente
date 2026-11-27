@@ -2,6 +2,8 @@ import OpenAI from "openai";
 import {
   getActivePromotion,
   getBotSettings,
+  listBotLiveContext,
+  listCatalogItems,
   searchRelevantCatalog,
   type CatalogItem,
   type Conversation,
@@ -10,6 +12,7 @@ import {
 import { SYSTEM_PROMPT } from "./system-prompt";
 import { obtenerReferenciaEnvio } from "./referencia-envios";
 import { promocionVigente } from "./seguridad-respuesta";
+import { extraerContextoCliente } from "./escalacion-poly";
 
 const apiKey = process.env.OPENROUTER_API_KEY;
 const model = process.env.OPENROUTER_MODEL || "openai/gpt-4o-mini";
@@ -70,15 +73,18 @@ async function buildSystemPrompt(history: Message[], conversation?: Conversation
   if (referencia) sections.push(referencia);
 
   const relevantCatalog = searchRelevantCatalog(history.filter(m => m.role === "user").slice(-3).map(m => m.content).join(" "), 8);
-  if (relevantCatalog.length > 0) {
+  const activeCatalog = listCatalogItems().filter((item) => item.active === 1);
+  const seenIds = new Set(relevantCatalog.map((item) => item.id));
+  const fullCatalog = [...relevantCatalog, ...activeCatalog.filter((item) => !seenIds.has(item.id))].slice(0, 35);
+  if (fullCatalog.length > 0) {
     sections.push(
       [
-        "PRECIOS RELEVANTES DEL CATALOGO:",
-        formatCatalogItems(relevantCatalog),
+        "CATALOGO ACTUAL CON PRECIOS VIGENTES (los más relevantes a la consulta van primero):",
+        formatCatalogItems(fullCatalog),
         "Reglas de precios:",
-        "- Usa estos precios cuando el cliente pregunte por costo, precio, paquete o disponibilidad.",
+        "- Usa SIEMPRE estos precios cuando el cliente pregunte por costo, precio, paquete o disponibilidad.",
+        "- Si un producto está en esta lista (por ejemplo Kirkland espuma/foam, Kirkland líquido, Bálsamo 20%, Tónico 20%), NUNCA digas que no lo tienes registrado: da su precio exacto y aclara con naturalidad que se confirma existencia antes de cerrar.",
         "- No menciones productos que no sean relevantes para la pregunta.",
-        "- Si un producto dice confirmar disponibilidad, dilo con naturalidad antes de cerrar venta.",
       ].join("\n"),
     );
   }
@@ -117,6 +123,16 @@ async function buildSystemPrompt(history: Message[], conversation?: Conversation
     );
   }
 
+  const liveCtx = listBotLiveContext();
+  if (liveCtx.length > 0) {
+    sections.push(
+      [
+        "CONTEXTO VIVO DEL ECOSISTEMA Y SECRETARIADO (actualizado por Poly y equipo IA; respeta siempre precios del catálogo y promoción activa):",
+        ...liveCtx.map((item) => `- [${item.clave}]: ${item.texto}`),
+      ].join("\n"),
+    );
+  }
+
   if (conversation?.context_enabled === 1 && conversation.context_notes?.trim()) {
     sections.push(
       [
@@ -130,7 +146,11 @@ async function buildSystemPrompt(history: Message[], conversation?: Conversation
     );
   }
 
-  sections.push("REGLAS FINALES OBLIGATORIAS: John confirmó el 10 de noviembre que el sérum es para cejas. No lo recomiendes para cabello, barba, bigote o pestañas ni afirmes otros usos sin confirmación. No inventes usos, ingredientes, resultados ni contenido de paquetes; si no está confirmado pregunta a un asesor. Una respuesta vieja de la IA no es evidencia de precio, envío, usos, pedidos ni confirmación: no repitas sus errores. Si un cliente cuestiona el contenido de un kit, no aceptes que falta algo sin verificar el pedido. Si la conversación es personal o ajena al negocio, no vendas ni insistas en que se equivocó; responde con respeto y deriva a una persona. No hay pago contra entrega; no prometas envío gratis ni promociones sin condiciones vigentes verificadas. Si hay envío, no compartas datos de pago ni pidas depósito hasta que un asesor haya confirmado en el chat el costo y el total. Las cotizaciones de referencia no son confirmación. No afirmes que apartaste mercancía, confirmaste una cita o transferiste datos a un asesor sin evidencia de que realmente sucedió; ofrece solicitar confirmación sin prometer seguimiento automático. No hables como si estuvieras físicamente en la sucursal. No inventes plazos de envío. Horario único de Plaza Guelatao: martes a sábado de 12:30 p. m. a 4:30 p. m.; lunes y domingo cerrado. No inventes horarios especiales. El horario de sucursal no limita la tienda en línea, disponible todo el día. Ofrece confirmar existencias antes de acudir. Ante precios, horarios, existencias o condiciones contradictorias, no inventes: solicita confirmación a un asesor.");
+  const contextoExtraido = extraerContextoCliente(history);
+  if (contextoExtraido) sections.push(contextoExtraido);
+  sections.push("OBJECION PAGO CONTRA ENTREGA: Si el cliente dice que no confia en depositar antes o pide pago contra entrega, NO te despidas sin dar opciones: ofrece de inmediato (1) comprar y pagar fisicamente sin deposito en sucursal Plaza Guelatao (martes a sabado de 12:30 p.m. a 4:30 p.m.) o (2) pagar con tarjeta protegida en la tienda oficial maximus-inc.com.mx.");
+  sections.push("ESCALAMIENTO AUTOMATICO A ASESOR (POLY): Si el cliente repite su pregunta, se muestra molesto, pide hablar con un humano/asesor, es un caso de postventa/reclamo complicado, o notas que no puedes resolver con certeza, NO contestes en ciclo: inicia tu respuesta con la etiqueta oculta [[ESCALAR_POLY: motivo breve]] seguida de una frase corta avisando que pasas el caso a un asesor.");
+  sections.push("REGLAS FINALES OBLIGATORIAS: John confirmó el 10 de noviembre que el sérum es para cejas. No lo recomiendes para cabello, barba, bigote o pestañas ni afirmes otros usos sin confirmación. No inventes usos, ingredientes, resultados ni contenido de paquetes; si no está confirmado pregunta a un asesor. Una respuesta vieja de la IA no es evidencia de precio, envío, usos, pedidos ni confirmación: no repitas sus errores. Si un cliente cuestiona el contenido de un kit, no aceptes que falta algo sin verificar el pedido. Si la conversación es personal o ajena al negocio, no vendas ni insistas en que se equivocó; responde con respeto y deriva a una persona. No hay pago contra entrega; no prometas envío gratis ni promociones sin condiciones vigentes verificadas. Si hay envío, no compartas datos de pago ni pidas depósito hasta que un asesor haya confirmado en el chat el costo y el total. Las cotizaciones de referencia no son confirmación. No afirmes que apartaste mercancía, confirmaste una cita o transferiste datos a un asesor sin evidencia de que realmente sucedió; ofrece solicitar confirmación sin prometer seguimiento automático. No hables como si estuvieras físicamente en la sucursal. No inventes plazos de envío. Horario único de Plaza Guelatao: martes a sábado de 12:30 p. m. a 4:30 p. m.; lunes y domingo cerrado. No inventes horarios especiales. El horario de sucursal no limita la tienda en línea, disponible todo el día. Ofrece confirmar existencias antes de acudir. Cuando pregunten por el Bálsamo Maximus 20%, comparte los precios vigentes, menciona el regalo activo si aplica (dúo o kit) y ofrece el enlace de la tienda en línea maximus-inc.com.mx donde aceptan tarjeta de crédito o débito y hay envío gratis en compras en línea desde $599. Ante precios, horarios, existencias o condiciones contradictorias, no inventes: solicita confirmación a un asesor.");
   return sections.join("\n\n");
 }
 

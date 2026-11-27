@@ -55,7 +55,9 @@ export async function POST(req: NextRequest, { params }: Ctx) {
     );
   }
 
-  const messageId = insertMessage(id, "human", content);
+  const usuario = req.headers.get("x-usuario")?.trim();
+  const senderLabel = usuario === "maximus" ? "Humano · Panel (John)" : usuario ? `Humano · Panel (${usuario})` : "Humano · Panel";
+  const messageId = insertMessage(id, "human", content, senderLabel);
   enqueueOutbox(
     id,
     conversation.phone,

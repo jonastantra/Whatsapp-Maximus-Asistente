@@ -25,6 +25,9 @@ import {
   markOutboxSending,
   markOutboxSent,
   setConnectionState,
+  conversationHasInboundUserMessage,
+  updateConversationResolvedJid,
+  updateOutboxDeliveryStatus,
 } from "../db";
 import { botLog } from "../bot-log";
 import { handleIncomingMessage } from "./handler";
@@ -151,7 +154,20 @@ async function processOutbox(sock: WASocket): Promise<void> {
 
       try {
         const content = contenidoOutbox(item);
-        const sent = await withDeliveryTimeout(sock.sendMessage(jidFromPhone(item.phone), content));
+        let targetJid = jidFromPhone(item.phone);
+        if (!targetJid.endsWith("@lid") && !conversationHasInboundUserMessage(item.conversation_id)) {
+          try {
+            const resolved = await resolveWhatsappJid(sock, item.phone);
+            if (resolved && resolved !== targetJid) {
+              botLog(`[bot] JID resuelto para chat nuevo ${item.conversation_id}: ${item.phone} -> ${resolved}`);
+              targetJid = resolved;
+              updateConversationResolvedJid(item.conversation_id, resolved);
+            }
+          } catch (resErr) {
+            botLog(`[bot] Aviso resolviendo JID nuevo ${item.phone}`, { error: String(resErr) });
+          }
+        }
+        const sent = await withDeliveryTimeout(sock.sendMessage(targetJid, content));
         markOutboxSent(item.id, sent?.key?.id);
         botLog(`[bot] → Mensaje confirmado para ${item.phone}`, {
           outboxId: item.id,
@@ -356,6 +372,16 @@ export async function startBaileys(): Promise<BaileysHandle> {
   };
 
   sock.ev.on("creds.update", saveCreds);
+
+  sock.ev.on("messages.update", (updates) => {
+    for (const u of updates) {
+      if (!u.key?.fromMe || !u.key?.id || u.update?.status == null) continue;
+      const st = Number(u.update.status);
+      if (st === 3) updateOutboxDeliveryStatus(u.key.id, "delivered");
+      else if (st === 4 || st === 5) updateOutboxDeliveryStatus(u.key.id, "read");
+      else if (st === 0) updateOutboxDeliveryStatus(u.key.id, "failed");
+    }
+  });
 
   sock.ev.on("messages.upsert", ({ messages, type }) => {
     botLog(`[bot] messages.upsert type=${type} count=${messages.length}`, {

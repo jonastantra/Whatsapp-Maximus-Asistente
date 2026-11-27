@@ -1,5 +1,5 @@
 import { downloadMediaMessage, type WAMessage } from "baileys";
-import { saveMessageImage } from "./db";
+import { saveMessageImage, appendImageDescription } from "./db";
 
 const LIMIT = 10 * 1024 * 1024;
 
@@ -33,5 +33,45 @@ export async function guardarImagenWhatsApp(messageId: number, msg: WAMessage): 
     const mime = imageMime(data);
     if (!mime) throw new Error("Formato de imagen no admitido");
     saveMessageImage(messageId, mime, data);
+    void describirImagenConIA(messageId, mime, data);
   } finally { clearTimeout(timer); }
+}
+
+async function describirImagenConIA(messageId: number, mime: string, data: Buffer): Promise<void> {
+  const apiKey = process.env.OPENROUTER_API_KEY;
+  if (!apiKey || apiKey === "sk-or-..." || data.length > 3 * 1024 * 1024) return;
+  try {
+    const b64 = data.toString("base64");
+    const ctrl = new AbortController();
+    const t = setTimeout(() => ctrl.abort(), 14000);
+    const resp = await fetch("https://openrouter.ai/api/v1/chat/completions", {
+      method: "POST",
+      signal: ctrl.signal,
+      headers: {
+        "Content-Type": "application/json",
+        "Authorization": `Bearer ${apiKey}`,
+      },
+      body: JSON.stringify({
+        model: "openai/gpt-4o-mini",
+        max_tokens: 140,
+        messages: [{
+          role: "user",
+          content: [
+            {
+              type: "text",
+              text: "Describe brevemente en espanol (max 2 frases) esta imagen enviada por un cliente de una tienda de minoxidil/balsamos. Si es comprobante de pago indica banco, monto y fecha. Si es foto de producto o pedido indica que producto y cuantas piezas se ven.",
+            },
+            { type: "image_url", image_url: { url: `data:${mime};base64,${b64}` } },
+          ],
+        }],
+      }),
+    });
+    clearTimeout(t);
+    if (!resp.ok) return;
+    const j = await resp.json() as { choices?: Array<{ message?: { content?: string } }> };
+    const desc = j?.choices?.[0]?.message?.content?.trim();
+    if (desc) appendImageDescription(messageId, desc);
+  } catch {
+    // No bloquear nunca la recepcion si falla vision
+  }
 }

@@ -195,6 +195,7 @@ export function getHumanHandoff(text: string): HumanHandoff | null {
     "reembolso",
     "no llego",
     "no me llego",
+    "no ha llegado",
     "paquete perdido",
     "reclamo",
     "queja",
@@ -202,13 +203,25 @@ export function getHumanHandoff(text: string): HumanHandoff | null {
     "enojado",
     "factura",
     "facturacion",
+    "equivocado",
+    "equivocada",
+    "llego mal",
+    "me llego otro",
+    "me llego otra",
+    "no pedi",
+    "producto incorrecto",
+    "falto",
+    "incompleto",
+    "pedido mal",
+    "detalle con mi pedido",
+    "problema con mi pedido",
   ];
 
   if (includesAny(normalized, postSaleKeywords)) {
     return {
       reason: "postventa",
       reply:
-        "Claro, para revisarlo bien te paso con un asesor humano. En un momento te apoyan con el seguimiento.",
+        "Lamento mucho el inconveniente, con gusto lo revisamos y resolvemos. Para agilizarlo, por favor mándame en un mensaje: 1) tu nombre completo, 2) tu número de pedido y 3) una foto de lo que recibiste (si aplica). Ya avisé a un asesor para darle seguimiento.",
     };
   }
 
